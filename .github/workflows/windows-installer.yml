@@ -1,0 +1,157 @@
+name: Windows installer CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Build production application
+        run: npm run build
+
+      - name: Ensure isolated build output does not exist
+        shell: pwsh
+        run: |
+          $directories = @(
+            (Join-Path $env:RUNNER_TEMP 'classmate-companion-windows-build'),
+            (Join-Path $env:RUNNER_TEMP 'classmate-companion-windows-artifacts')
+          )
+          foreach ($directory in $directories) {
+            if (Test-Path -LiteralPath $directory) {
+              throw "Build directory already exists; refusing to overwrite it: $directory"
+            }
+          }
+
+      - name: Build Windows x64 NSIS installer
+        run: npm exec -- electron-builder --win nsis --x64 --publish never "--config.directories.output=$env:RUNNER_TEMP\classmate-companion-windows-build"
+
+      - name: Verify installer, update metadata, and blockmap
+        id: verify
+        shell: pwsh
+        env:
+          BUILD_OUTPUT: ${{ runner.temp }}\classmate-companion-windows-build
+          ARTIFACT_OUTPUT: ${{ runner.temp }}\classmate-companion-windows-artifacts
+        run: |
+          @'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const yaml = require("js-yaml");
+
+          const output = process.env.BUILD_OUTPUT;
+          const artifactOutput = process.env.ARTIFACT_OUTPUT;
+          const packageJson = require("./package.json");
+          const installers = fs.readdirSync(output)
+            .filter((name) => name.toLowerCase().endsWith(".exe") && !name.startsWith("__uninstaller-"));
+
+          if (installers.length !== 1) {
+            throw new Error(`Expected exactly one installer; found ${installers.length}.`);
+          }
+
+          const installerName = installers[0];
+          const installerPath = path.join(output, installerName);
+          const installerStat = fs.statSync(installerPath);
+          if (!installerStat.isFile() || installerStat.size < 10 * 1024 * 1024) {
+            throw new Error(`Installer is missing or unexpectedly small: ${installerPath} (${installerStat.size} bytes).`);
+          }
+
+          const file = fs.openSync(installerPath, "r");
+          const header = Buffer.alloc(2);
+          try {
+            if (fs.readSync(file, header, 0, header.length, 0) !== header.length || header.toString("ascii") !== "MZ") {
+              throw new Error(`Installer is not a valid Windows executable: ${installerPath}`);
+            }
+          } finally {
+            fs.closeSync(file);
+          }
+
+          const metadataPath = path.join(output, "latest.yml");
+          const metadata = yaml.load(fs.readFileSync(metadataPath, "utf8"));
+          if (!metadata || metadata.version !== packageJson.version) {
+            throw new Error(`latest.yml version does not match package version ${packageJson.version}.`);
+          }
+
+          const referencedName = (reference) =>
+            typeof reference === "string" && /\.exe(?:[?#].*)?$/i.test(reference)
+              ? reference.split(/[?#]/, 1)[0].split("/").pop()
+              : null;
+          const fileEntries = Array.isArray(metadata.files) ? metadata.files : [];
+          const referencedInstallers = [...new Set([
+            referencedName(metadata.path),
+            ...fileEntries.map((entry) => referencedName(entry && (entry.url || entry.path))),
+          ].filter(Boolean))];
+
+          if (referencedInstallers.length !== 1) {
+            throw new Error(`latest.yml must reference exactly one installer; found ${referencedInstallers.join(", ") || "none"}.`);
+          }
+
+          const publishedInstallerName = referencedInstallers[0];
+          const installerEntry = fileEntries.find((entry) =>
+            referencedName(entry && (entry.url || entry.path)) === publishedInstallerName
+          );
+          if (!installerEntry) {
+            throw new Error(`latest.yml has no file metadata for ${publishedInstallerName}.`);
+          }
+          if (installerEntry.size !== installerStat.size) {
+            throw new Error(`latest.yml installer size does not match the built installer (${installerEntry.size} vs ${installerStat.size} bytes).`);
+          }
+
+          const installerSha512 = crypto.createHash("sha512").update(fs.readFileSync(installerPath)).digest("base64");
+          if (installerEntry.sha512 !== installerSha512 || (metadata.sha512 && metadata.sha512 !== installerSha512)) {
+            throw new Error("latest.yml SHA-512 does not match the built installer.");
+          }
+
+          const blockmapPath = `${installerPath}.blockmap`;
+          if (!fs.existsSync(blockmapPath) || !fs.statSync(blockmapPath).isFile() || fs.statSync(blockmapPath).size === 0) {
+            throw new Error(`Missing or empty installer blockmap: ${blockmapPath}`);
+          }
+
+          fs.mkdirSync(artifactOutput);
+          const stagedInstallerPath = path.join(artifactOutput, publishedInstallerName);
+          const stagedBlockmapPath = `${stagedInstallerPath}.blockmap`;
+          fs.copyFileSync(installerPath, stagedInstallerPath);
+          fs.copyFileSync(blockmapPath, stagedBlockmapPath);
+          fs.copyFileSync(metadataPath, path.join(artifactOutput, "latest.yml"));
+
+          console.log(`Verified installer (${installerStat.size} bytes): ${installerPath}`);
+          console.log(`Verified update metadata: ${metadataPath}`);
+          console.log(`Verified blockmap: ${blockmapPath}`);
+          console.log(`Staged updater-compatible installer and blockmap: ${publishedInstallerName}`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `installer=${publishedInstallerName}\n`);
+          '@ | node -
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Installer verification failed.'
+          }
+
+      - name: Upload verified Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Classmate-Companion-Windows-installer
+          path: |
+            ${{ runner.temp }}\classmate-companion-windows-artifacts\${{ steps.verify.outputs.installer }}
+            ${{ runner.temp }}\classmate-companion-windows-artifacts\${{ steps.verify.outputs.installer }}.blockmap
+            ${{ runner.temp }}\classmate-companion-windows-artifacts\latest.yml
+          if-no-files-found: error
+          retention-days: 14
