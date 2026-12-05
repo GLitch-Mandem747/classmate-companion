@@ -108,6 +108,9 @@ jobs:
           }
 
           const publishedInstallerName = referencedInstallers[0];
+          if (publishedInstallerName !== installerName) {
+            throw new Error(`latest.yml references ${publishedInstallerName}, but the build produced ${installerName}.`);
+          }
           const installerEntry = fileEntries.find((entry) =>
             referencedName(entry && (entry.url || entry.path)) === publishedInstallerName
           );
@@ -145,7 +148,7 @@ jobs:
             throw 'Installer verification failed.'
           }
 
-      - name: Upload verified Windows installer artifacts
+      - name: Upload verified installer as a CI artifact (not a GitHub Release)
         uses: actions/upload-artifact@v4
         with:
           name: Classmate-Companion-Windows-installer

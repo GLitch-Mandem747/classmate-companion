@@ -1,7 +1,7 @@
 {
   "name": "classmate-companion",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
@@ -92,6 +92,7 @@
   "build": {
     "appId": "com.softwarearmy.classmatecompanion",
     "productName": "Classmate Companion",
+    "artifactName": "Classmate-Companion-Setup-${version}.${ext}",
     "directories": {
       "output": "release"
     },
@@ -101,6 +102,7 @@
     ],
     "asar": true,
     "win": {
+      "signAndEditExecutable": false,
       "target": [
         {
           "target": "nsis",

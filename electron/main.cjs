@@ -3,7 +3,17 @@ const { autoUpdater } = require("electron-updater");
 const path = require("path");
 
 const isDev = !app.isPackaged;
+const developmentMessage =
+  "Automatic updates are available only in the packaged production application.";
 let mainWindow = null;
+let checkInFlight = false;
+let downloadInFlight = false;
+let updateAvailable = false;
+let updateDownloaded = false;
+let installationStarted = false;
+let availableVersion = null;
+let activeOperation = null;
+const reportedErrors = new WeakSet();
 
 function sendUpdateStatus(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -11,59 +21,158 @@ function sendUpdateStatus(channel, payload) {
   }
 }
 
-function setupAutoUpdater() {
-  if (isDev) return;
+function getErrorMessage(error) {
+  if (error && typeof error.message === "string" && error.message.trim()) {
+    return error.message;
+  }
+  return "An unexpected updater error occurred.";
+}
 
-  autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = true;
+function reportUpdateError(error, operation = activeOperation || "check") {
+  const isObjectError = error !== null && (typeof error === "object" || typeof error === "function");
+  if (isObjectError && reportedErrors.has(error)) {
+    return { ok: false, state: "error", message: getErrorMessage(error), operation };
+  }
+  if (isObjectError) reportedErrors.add(error);
 
-  autoUpdater.on("checking-for-update", () => {
-    sendUpdateStatus("update-checking");
-  });
+  const message = getErrorMessage(error);
+  console.error("Update operation failed:", error);
+  sendUpdateStatus("update-error", { message, operation });
+  return { ok: false, state: "error", message, operation };
+}
 
-  autoUpdater.on("update-available", (info) => {
-    sendUpdateStatus("update-available", {
-      version: info.version,
-    });
-  });
+function reportUnavailable() {
+  return { ok: false, state: "unavailable", message: developmentMessage };
+}
 
-  autoUpdater.on("update-not-available", () => {
-    sendUpdateStatus("update-not-available");
-  });
+async function checkForUpdatesSafely() {
+  if (isDev) return reportUnavailable();
+  if (checkInFlight || downloadInFlight || installationStarted) {
+    return {
+      ok: true,
+      state: "busy",
+      message: "An update operation is already in progress.",
+    };
+  }
 
-  autoUpdater.on("download-progress", (progress) => {
-    sendUpdateStatus("update-download-progress", progress);
-  });
+  checkInFlight = true;
+  activeOperation = "check";
+  try {
+    await autoUpdater.checkForUpdates();
+    return { ok: true, state: "checking" };
+  } catch (error) {
+    return reportUpdateError(error, "check");
+  } finally {
+    checkInFlight = false;
+    activeOperation = null;
+  }
+}
 
-  autoUpdater.on("update-downloaded", (info) => {
-    sendUpdateStatus("update-downloaded", {
-      version: info.version,
-    });
-  });
+async function downloadUpdateSafely() {
+  if (isDev) return reportUnavailable();
+  if (checkInFlight || downloadInFlight || installationStarted) {
+    return {
+      ok: true,
+      state: "busy",
+      message: "An update operation is already in progress.",
+    };
+  }
+  if (updateDownloaded) return { ok: true, state: "downloaded" };
+  if (!updateAvailable) {
+    return {
+      ok: false,
+      state: "error",
+      message: "There is no available update to download. Check for updates first.",
+      operation: "download",
+    };
+  }
 
-  autoUpdater.on("error", (error) => {
-    sendUpdateStatus("update-error", error.message);
-  });
-
-  ipcMain.handle("check-for-updates", async () => {
-    if (isDev) return null;
-    try {
-      return await autoUpdater.checkForUpdates();
-    } catch (error) {
-      sendUpdateStatus("update-error", error.message);
-      return null;
+  downloadInFlight = true;
+  activeOperation = "download";
+  try {
+    await autoUpdater.downloadUpdate();
+    if (!updateDownloaded) {
+      updateDownloaded = true;
+      sendUpdateStatus("update-downloaded", { version: availableVersion });
     }
-  });
+    return { ok: true, state: "downloaded" };
+  } catch (error) {
+    return reportUpdateError(error, "download");
+  } finally {
+    downloadInFlight = false;
+    activeOperation = null;
+  }
+}
 
-  ipcMain.handle("download-update", async () => {
-    if (isDev) return null;
-    return autoUpdater.downloadUpdate();
-  });
+function installUpdateSafely() {
+  if (isDev) return reportUnavailable();
+  if (!updateDownloaded) {
+    return {
+      ok: false,
+      state: "error",
+      message: "The update must finish downloading before it can be installed.",
+      operation: "install",
+    };
+  }
+  if (installationStarted) {
+    return { ok: true, state: "installation-pending" };
+  }
 
-  ipcMain.handle("install-update", () => {
-    if (isDev) return;
+  installationStarted = true;
+  activeOperation = "install";
+  try {
     autoUpdater.quitAndInstall();
-  });
+    return { ok: true, state: "installation-pending" };
+  } catch (error) {
+    installationStarted = false;
+    activeOperation = null;
+    return reportUpdateError(error, "install");
+  }
+}
+
+function setupAutoUpdater() {
+  if (!isDev) {
+    autoUpdater.autoDownload = false;
+    autoUpdater.autoInstallOnAppQuit = false;
+
+    autoUpdater.on("checking-for-update", () => {
+      sendUpdateStatus("update-checking");
+    });
+
+    autoUpdater.on("update-available", (info) => {
+      updateAvailable = true;
+      updateDownloaded = false;
+      availableVersion = info.version;
+      sendUpdateStatus("update-available", { version: info.version });
+    });
+
+    autoUpdater.on("update-not-available", () => {
+      updateAvailable = false;
+      availableVersion = null;
+      sendUpdateStatus("update-not-available");
+    });
+
+    autoUpdater.on("download-progress", (progress) => {
+      sendUpdateStatus("update-download-progress", {
+        percent: progress.percent,
+      });
+    });
+
+    autoUpdater.on("update-downloaded", (info) => {
+      updateAvailable = true;
+      updateDownloaded = true;
+      availableVersion = info.version;
+      sendUpdateStatus("update-downloaded", { version: info.version });
+    });
+
+    autoUpdater.on("error", (error) => {
+      reportUpdateError(error);
+    });
+  }
+
+  ipcMain.handle("check-for-updates", checkForUpdatesSafely);
+  ipcMain.handle("download-update", downloadUpdateSafely);
+  ipcMain.handle("install-update", installUpdateSafely);
 }
 
 function createWindow() {
@@ -92,11 +201,6 @@ function createWindow() {
 
   mainWindow.webContents.on("did-finish-load", () => {
     console.log("Window loaded successfully.");
-    if (!isDev) {
-      autoUpdater.checkForUpdates().catch((error) => {
-        sendUpdateStatus("update-error", error.message);
-      });
-    }
   });
 }
 
