@@ -220,9 +220,13 @@ jobs:
             throw new Error(`Built app.asar exceeds the 250 MiB update limit: ${archive.length} bytes.`);
           }
           const sha256 = crypto.createHash("sha256").update(archive).digest("hex");
-          const files = asar.listPackage(appAsar).map((name) =>
-            name.replace(/\\/g, "/").replace(/^\/+/, "")
-          );
+          const files = asar.listPackage(appAsar).map((name) => {
+            let normalizedName = name.split(String.fromCharCode(92)).join("/");
+            while (normalizedName.startsWith("/")) {
+              normalizedName = normalizedName.slice(1);
+            }
+            return normalizedName;
+          });
           if (!files.includes("package.json") ||
               !files.includes("electron/main.cjs") ||
               !files.includes("dist/index.html")) {
