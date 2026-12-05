@@ -1,0 +1,416 @@
+name: Publish ASAR update assets
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing stable release tag that will receive app.asar and version.json"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-asar-assets-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish-asar-assets:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+
+    steps:
+      - name: Verify existing release and tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (-not $env:RELEASE_TAG) {
+            throw "A release tag is required."
+          }
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Release tag must be semantic, for example v1.0.2."
+          }
+
+          $release = gh release view $env:RELEASE_TAG `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --json tagName,isDraft,isPrerelease,assets |
+            ConvertFrom-Json
+
+          if ($release.tagName -ne $env:RELEASE_TAG) {
+            throw "GitHub returned a different release tag."
+          }
+          if ($release.isDraft) {
+            throw "ASAR assets cannot be published to a draft release."
+          }
+          if ($release.isPrerelease) {
+            throw "ASAR assets cannot be published to a prerelease."
+          }
+
+          $assetNames = @($release.assets | ForEach-Object { $_.name })
+          foreach ($asset in @("app.asar", "version.json")) {
+            if ($assetNames -contains $asset) {
+              throw "Release asset already exists and will not be overwritten: $asset"
+            }
+          }
+
+      - name: Check out exact release tag
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Validate tagged ASAR updater source
+        shell: pwsh
+        run: |
+          @'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const packageJson = require("./package.json");
+          const tag = process.env.RELEASE_TAG;
+
+          if (!tag || tag !== `v${packageJson.version}`) {
+            throw new Error(`Release tag ${tag || "(missing)"} does not match package version ${packageJson.version}.`);
+          }
+          if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(packageJson.version)) {
+            throw new Error(`Invalid package semantic version: ${packageJson.version}`);
+          }
+          if (!packageJson.minimumSupportedVersion ||
+              !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(packageJson.minimumSupportedVersion)) {
+            throw new Error("minimumSupportedVersion must be a valid semantic version.");
+          }
+          const parseSemVer = (value) => {
+            const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/.exec(value);
+            return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+          };
+          const minimumParts = parseSemVer(packageJson.minimumSupportedVersion);
+          const releaseParts = parseSemVer(packageJson.version);
+          const compareParts = (left, right) =>
+            left[0] !== right[0] ? left[0] - right[0] :
+            left[1] !== right[1] ? left[1] - right[1] :
+            left[2] - right[2];
+          if (!minimumParts || !releaseParts ||
+              compareParts(minimumParts, releaseParts) > 0 ||
+              compareParts(minimumParts, [1, 0, 0]) > 0) {
+            throw new Error("minimumSupportedVersion must support 1.0.0 and must not exceed the release version.");
+          }
+
+          for (const file of [
+            "electron/main.cjs",
+            "electron/preload.cjs",
+            "electron/updater-helper/main.cjs",
+            "electron/updater-helper/package.json",
+            "src/components/UpdateNotifier.tsx",
+          ]) {
+            if (!fs.existsSync(file)) {
+              throw new Error(`Tagged source is missing required ASAR updater file: ${file}`);
+            }
+          }
+
+          const mainSource = fs.readFileSync("electron/main.cjs", "utf8");
+          if (mainSource.includes("electron-updater") ||
+              mainSource.includes("quitAndInstall") ||
+              mainSource.includes("isBenignUpdateError")) {
+            throw new Error("The tagged source appears to contain obsolete electron-updater implementation.");
+          }
+          if (!mainSource.includes("/releases/latest/download/version.json")) {
+            throw new Error("The tagged source does not use the expected latest manifest endpoint.");
+          }
+          if (!mainSource.includes("GLitch-Mandem747/classmate-companion")) {
+            throw new Error("The tagged source is not restricted to the official GitHub repository.");
+          }
+
+          const helperSource = fs.readFileSync("electron/updater-helper/main.cjs", "utf8");
+          if (!helperSource.includes("update-sha256") ||
+              !helperSource.includes("app.asar") ||
+              !helperSource.includes("relaunch")) {
+            throw new Error("The tagged updater helper is incomplete.");
+          }
+
+          console.log(`Validated tagged ASAR updater source at ${process.env.GITHUB_SHA || "the checked-out commit"}.`);
+          '@ | node -
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tagged ASAR updater source validation failed."
+          }
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Build production application
+        run: npm run build
+
+      - name: Build isolated Windows application
+        shell: pwsh
+        env:
+          ASAR_BUILD_OUTPUT: ${{ runner.temp }}\classmate-companion-release-asar
+        run: |
+          npm exec -- electron-builder --win dir --x64 --publish never "--config.directories.output=$env:ASAR_BUILD_OUTPUT"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ASAR application build failed."
+          }
+
+      - name: Generate and verify release assets
+        id: assets
+        shell: pwsh
+        env:
+          ASAR_BUILD_OUTPUT: ${{ runner.temp }}\classmate-companion-release-asar
+          ASAR_ARTIFACT_OUTPUT: ${{ runner.temp }}\classmate-asar-release-assets
+        run: |
+          @'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const asar = require("@electron/asar");
+
+          const buildOutput = process.env.ASAR_BUILD_OUTPUT;
+          const artifactOutput = process.env.ASAR_ARTIFACT_OUTPUT;
+          const releaseTag = process.env.RELEASE_TAG;
+          const packageJson = require("./package.json");
+          const expectedTag = `v${packageJson.version}`;
+
+          if (!releaseTag || releaseTag !== expectedTag) {
+            throw new Error(`Release tag ${releaseTag || "(missing)"} does not match package version ${packageJson.version}.`);
+          }
+          if (!packageJson.minimumSupportedVersion ||
+              !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(packageJson.minimumSupportedVersion)) {
+            throw new Error("minimumSupportedVersion must be a valid semantic version.");
+          }
+          const parseSemVer = (value) => {
+            const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/.exec(value);
+            return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+          };
+          const minimumParts = parseSemVer(packageJson.minimumSupportedVersion);
+          const releaseParts = parseSemVer(packageJson.version);
+          const compareParts = (left, right) =>
+            left[0] !== right[0] ? left[0] - right[0] :
+            left[1] !== right[1] ? left[1] - right[1] :
+            left[2] - right[2];
+          if (!minimumParts || !releaseParts ||
+              compareParts(minimumParts, releaseParts) > 0 ||
+              compareParts(minimumParts, [1, 0, 0]) > 0) {
+            throw new Error("minimumSupportedVersion must support 1.0.0 and must not exceed the release version.");
+          }
+
+          const appAsar = path.join(buildOutput, "win-unpacked", "resources", "app.asar");
+          const unpackedResources = path.join(buildOutput, "win-unpacked", "resources", "app.asar.unpacked");
+          if (!fs.existsSync(appAsar) || !fs.statSync(appAsar).isFile()) {
+            throw new Error(`Built app.asar is missing: ${appAsar}`);
+          }
+          if (fs.existsSync(unpackedResources)) {
+            throw new Error("This ASAR-only update contains app.asar.unpacked resources and requires a full installer.");
+          }
+
+          const archive = fs.readFileSync(appAsar);
+          if (archive.length < 100) {
+            throw new Error("Built app.asar is unexpectedly small.");
+          }
+          const maximumAsarSize = 250 * 1024 * 1024;
+          if (archive.length > maximumAsarSize) {
+            throw new Error(`Built app.asar exceeds the 250 MiB update limit: ${archive.length} bytes.`);
+          }
+          const sha256 = crypto.createHash("sha256").update(archive).digest("hex");
+          const files = asar.listPackage(appAsar).map((name) =>
+            name.replace(/\\/g, "/").replace(/^\/+/, "")
+          );
+          if (!files.includes("package.json") ||
+              !files.includes("electron/main.cjs") ||
+              !files.includes("dist/index.html")) {
+            throw new Error("Built app.asar is missing required application entry files.");
+          }
+          if (files.some((name) => name.startsWith("electron/updater-helper/"))) {
+            throw new Error("The independent updater helper must not be embedded in app.asar.");
+          }
+
+          const manifest = {
+            version: packageJson.version,
+            minimumSupportedVersion: packageJson.minimumSupportedVersion,
+            appAsarUrl: `https://github.com/GLitch-Mandem747/classmate-companion/releases/download/${releaseTag}/app.asar`,
+            sha256,
+            fileSize: archive.length,
+            releaseNotes: `Classmate Companion ${packageJson.version}`,
+            publishedAt: new Date().toISOString()
+          };
+
+          fs.mkdirSync(artifactOutput);
+          fs.copyFileSync(appAsar, path.join(artifactOutput, "app.asar"));
+          fs.writeFileSync(
+            path.join(artifactOutput, "version.json"),
+            `${JSON.stringify(manifest, null, 2)}\n`
+          );
+
+          console.log(`Verified app.asar: ${archive.length} bytes, SHA-256 ${sha256}`);
+          console.log(`Generated version.json for ${releaseTag}`);
+          '@ | node -
+          if ($LASTEXITCODE -ne 0) {
+            throw "ASAR release asset generation failed."
+          }
+
+      - name: Upload app.asar and version.json
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload $env:RELEASE_TAG `
+            "${{ runner.temp }}\classmate-asar-release-assets\app.asar" `
+            "${{ runner.temp }}\classmate-asar-release-assets\version.json" `
+            --repo "$env:GITHUB_REPOSITORY"
+
+      - name: Verify release assets were uploaded
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $release = gh release view $env:RELEASE_TAG `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --json assets |
+            ConvertFrom-Json
+          $assetNames = @($release.assets | ForEach-Object { $_.name })
+          foreach ($asset in @("app.asar", "version.json")) {
+            if ($assetNames -notcontains $asset) {
+              throw "Required release asset was not uploaded: $asset"
+            }
+          }
+
+      - name: Download and verify version-specific release assets
+        shell: pwsh
+        env:
+          ASSET_OUTPUT: ${{ runner.temp }}\classmate-asar-verified-assets
+        run: |
+          New-Item -ItemType Directory -Path $env:ASSET_OUTPUT -Force | Out-Null
+          $manifestPath = Join-Path $env:ASSET_OUTPUT "version.json"
+          $downloadedAppAsar = Join-Path $env:ASSET_OUTPUT "app.asar"
+          $tagVersion = $env:RELEASE_TAG.TrimStart("v")
+          $manifestUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/version.json"
+          $appAsarUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/app.asar"
+
+          curl.exe --fail --location --silent --show-error `
+            --retry 3 --retry-delay 2 `
+            "$manifestUrl" --output "$manifestPath"
+          if ($LASTEXITCODE -ne 0) {
+            throw "The version-specific version.json asset could not be downloaded."
+          }
+
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $tagVersion) {
+            throw "Version-specific manifest is for $($manifest.version), not $tagVersion."
+          }
+          if ($manifest.appAsarUrl -ne $appAsarUrl) {
+            throw "Version-specific manifest references the wrong app.asar asset."
+          }
+          if ($manifest.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "Version-specific manifest contains an invalid SHA-256."
+          }
+          $parsedFileSize = 0L
+          if (-not [long]::TryParse([string]$manifest.fileSize, [ref]$parsedFileSize) -or $parsedFileSize -lt 100) {
+            throw "Version-specific manifest contains an invalid file size."
+          }
+          if ($manifest.fileSize -ne $parsedFileSize) {
+            throw "Version-specific manifest fileSize is not an integer."
+          }
+          if ($parsedFileSize -gt (250 * 1024 * 1024)) {
+            throw "Version-specific manifest exceeds the 250 MiB update limit."
+          }
+          if (-not $manifest.minimumSupportedVersion -or
+              $manifest.minimumSupportedVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Version-specific manifest contains an invalid minimumSupportedVersion."
+          }
+          if (-not $manifest.releaseNotes -or $manifest.releaseNotes -isnot [string]) {
+            throw "Version-specific manifest contains invalid releaseNotes."
+          }
+          $parsedPublishedAt = [datetime]::UtcNow
+          if (-not $manifest.publishedAt -or
+              [datetime]::TryParse([string]$manifest.publishedAt, [ref]$parsedPublishedAt) -eq $false) {
+            throw "Version-specific manifest contains an invalid publishedAt."
+          }
+
+          $minimumParts = $manifest.minimumSupportedVersion.Split(".")
+          $releaseParts = $tagVersion.Split(".")
+          $minimumSupportsRelease =
+            ([int]$minimumParts[0] -lt [int]$releaseParts[0]) -or
+            (([int]$minimumParts[0] -eq [int]$releaseParts[0]) -and ([int]$minimumParts[1] -lt [int]$releaseParts[1])) -or
+            (([int]$minimumParts[0] -eq [int]$releaseParts[0]) -and ([int]$minimumParts[1] -eq [int]$releaseParts[1]) -and ([int]$minimumParts[2] -le [int]$releaseParts[2]))
+          if (-not $minimumSupportsRelease) {
+            throw "minimumSupportedVersion exceeds the release version."
+          }
+
+          curl.exe --fail --location --silent --show-error `
+            --retry 3 --retry-delay 2 `
+            "$appAsarUrl" --output "$downloadedAppAsar"
+          if ($LASTEXITCODE -ne 0) {
+            throw "The version-specific app.asar asset could not be downloaded."
+          }
+
+          $downloadedSize = (Get-Item -LiteralPath $downloadedAppAsar).Length
+          if ($downloadedSize -ne [long]$manifest.fileSize) {
+            throw "Downloaded app.asar size does not match the manifest."
+          }
+
+          $downloadedHash = (Get-FileHash -LiteralPath $downloadedAppAsar -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($downloadedHash -ne $manifest.sha256.ToLowerInvariant()) {
+            throw "Downloaded app.asar SHA-256 does not match the manifest."
+          }
+
+          $manifestFieldNames = @($manifest.PSObject.Properties.Name)
+          $requiredFieldNames = @(
+            "version",
+            "minimumSupportedVersion",
+            "appAsarUrl",
+            "sha256",
+            "fileSize",
+            "releaseNotes",
+            "publishedAt"
+          )
+          if (($manifestFieldNames.Count -ne $requiredFieldNames.Count) -or
+              @(Compare-Object -ReferenceObject $requiredFieldNames -DifferenceObject $manifestFieldNames).Count -ne 0) {
+            throw "Version-specific manifest must contain exactly the seven supported fields."
+          }
+
+          Write-Host "Verified version-specific manifest: $($manifest.version)"
+          Write-Host "Verified app.asar size: $downloadedSize"
+          Write-Host "Verified app.asar SHA-256: $downloadedHash"
+
+      - name: Mark release as GitHub Latest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG" |
+            ConvertFrom-Json
+          gh api --method PATCH `
+            "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)" `
+            --raw-field make_latest=true
+
+      - name: Verify latest manifest endpoint
+        shell: pwsh
+        run: |
+          $manifestUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/version.json"
+          $latestManifestPath = Join-Path $env:RUNNER_TEMP "latest-version.json"
+
+          for ($attempt = 1; $attempt -le 12; $attempt++) {
+            Remove-Item -LiteralPath $latestManifestPath -Force -ErrorAction SilentlyContinue
+            curl.exe --fail --location --silent --show-error `
+              --retry 3 --retry-delay 2 `
+              "$manifestUrl" --output "$latestManifestPath"
+            if ($LASTEXITCODE -eq 0) {
+              $latest = Get-Content -LiteralPath $latestManifestPath -Raw | ConvertFrom-Json
+              $tagVersion = $env:RELEASE_TAG.TrimStart("v")
+              if ($latest.version -eq $tagVersion) {
+                Write-Host "Latest manifest resolves to $env:RELEASE_TAG."
+                exit 0
+              }
+            }
+            Start-Sleep -Seconds 5
+          }
+
+          throw "The /releases/latest/download/version.json endpoint did not resolve to $env:RELEASE_TAG."

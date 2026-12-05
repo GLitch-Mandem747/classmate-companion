@@ -2,6 +2,7 @@
 
 interface UpdateInfo {
   version: string;
+  releaseNotes?: string;
 }
 
 interface DownloadProgress {
@@ -13,8 +14,9 @@ type UpdateOperation = 'check' | 'download' | 'install';
 type UpdateActionResult =
   | {
       ok: true;
-      state: 'checking' | 'busy' | 'downloaded' | 'installation-pending';
+      state: 'checking' | 'available' | 'no-update' | 'busy' | 'downloaded' | 'installation-pending';
       message?: string;
+      version?: string;
     }
   | {
       ok: false;
@@ -37,6 +39,8 @@ interface ElectronAPI {
   onUpdateNotAvailable: (callback: () => void) => () => void;
   onUpdateDownloadProgress: (callback: (progress: DownloadProgress) => void) => () => void;
   onUpdateDownloaded: (callback: (info: UpdateInfo) => void) => () => void;
+  onUpdateVerifying: (callback: (info: UpdateInfo) => void) => () => void;
+  onUpdateInstalling: (callback: (info: UpdateInfo) => void) => () => void;
   onUpdateError: (callback: (error: UpdateError) => void) => () => void;
 }
 

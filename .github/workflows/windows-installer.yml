@@ -58,6 +58,7 @@ jobs:
           const crypto = require("node:crypto");
           const fs = require("node:fs");
           const path = require("node:path");
+          const asar = require("@electron/asar");
           const yaml = require("js-yaml");
 
           const output = process.env.BUILD_OUTPUT;
@@ -156,5 +157,75 @@ jobs:
             ${{ runner.temp }}\classmate-companion-windows-artifacts\${{ steps.verify.outputs.installer }}
             ${{ runner.temp }}\classmate-companion-windows-artifacts\${{ steps.verify.outputs.installer }}.blockmap
             ${{ runner.temp }}\classmate-companion-windows-artifacts\latest.yml
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build routine ASAR update artifact
+        shell: pwsh
+        env:
+          ASAR_BUILD_OUTPUT: ${{ runner.temp }}\classmate-companion-asar-build
+          ASAR_ARTIFACT_OUTPUT: ${{ runner.temp }}\classmate-companion-asar-artifacts
+        run: |
+          npm exec -- electron-builder --win dir --x64 --publish never "--config.directories.output=$env:ASAR_BUILD_OUTPUT"
+          if ($LASTEXITCODE -ne 0) {
+            throw 'ASAR application build failed.'
+          }
+
+          @'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const asar = require("@electron/asar");
+
+          const buildOutput = process.env.ASAR_BUILD_OUTPUT;
+          const artifactOutput = process.env.ASAR_ARTIFACT_OUTPUT;
+          const packageJson = require("./package.json");
+          const appAsar = path.join(buildOutput, "win-unpacked", "resources", "app.asar");
+
+          if (!fs.existsSync(appAsar) || !fs.statSync(appAsar).isFile()) {
+            throw new Error(`Built app.asar is missing: ${appAsar}`);
+          }
+          const archive = fs.readFileSync(appAsar);
+          if (archive.length < 100) {
+            throw new Error("Built app.asar is unexpectedly small.");
+          }
+          if (fs.existsSync(path.join(buildOutput, "win-unpacked", "resources", "app.asar.unpacked"))) {
+            throw new Error("This ASAR-only update contains app.asar.unpacked resources and requires a full installer.");
+          }
+          const archiveFiles = asar.listPackage(appAsar).map((name) =>
+            name.replace(/\\\\/g, "/").replace(/^\\/+/, "")
+          );
+          if (archiveFiles.some((name) => name.startsWith("electron/updater-helper/"))) {
+            throw new Error("The independent updater helper must not be embedded in app.asar.");
+          }
+
+          fs.mkdirSync(artifactOutput);
+          fs.copyFileSync(appAsar, path.join(artifactOutput, "app.asar"));
+          const sha256 = crypto.createHash("sha256").update(archive).digest("hex");
+          const manifest = {
+            version: packageJson.version,
+            minimumSupportedVersion: packageJson.minimumSupportedVersion,
+            appAsarUrl: `https://github.com/GLitch-Mandem747/classmate-companion/releases/download/v${packageJson.version}/app.asar`,
+            sha256,
+            fileSize: archive.length,
+            releaseNotes: `Classmate Companion ${packageJson.version}`,
+            publishedAt: new Date().toISOString()
+          };
+          fs.writeFileSync(path.join(artifactOutput, "version.json"), JSON.stringify(manifest, null, 2));
+
+          console.log(`Verified app.asar (${archive.length} bytes, SHA-256 ${sha256}).`);
+          console.log(`Generated version.json for ${packageJson.version}.`);
+          '@ | node -
+          if ($LASTEXITCODE -ne 0) {
+            throw 'ASAR update artifact verification failed.'
+          }
+
+      - name: Upload routine ASAR update artifacts (not a GitHub Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Classmate-Companion-ASAR-update
+          path: |
+            ${{ runner.temp }}\classmate-companion-asar-artifacts\app.asar
+            ${{ runner.temp }}\classmate-companion-asar-artifacts\version.json
           if-no-files-found: error
           retention-days: 14

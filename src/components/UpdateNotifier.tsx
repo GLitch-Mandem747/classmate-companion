@@ -5,10 +5,12 @@ import { Button } from '@/components/ui/button';
 type UpdateStatus =
   | 'idle'
   | 'checking'
-  | 'available'
   | 'no-update'
+  | 'available'
   | 'downloading'
+  | 'verifying'
   | 'downloaded'
+  | 'installing'
   | 'installation-pending'
   | 'error'
   | 'unavailable';
@@ -23,15 +25,14 @@ function getErrorMessage(error: unknown) {
 export function UpdateNotifier() {
   const [status, setStatus] = useState<UpdateStatus>('idle');
   const [version, setVersion] = useState('');
+  const [releaseNotes, setReleaseNotes] = useState('');
   const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState('');
-  const [errorOperation, setErrorOperation] = useState<'check' | 'download' | 'install'>('check');
-  const [isDownloading, setIsDownloading] = useState(false);
-  const [isInstalling, setIsInstalling] = useState(false);
+  const [errorOperation, setErrorOperation] = useState<UpdateOperation>('check');
   const [dismissed, setDismissed] = useState(false);
   const startupCheckRequested = useRef(false);
   const downloadInProgress = useRef(false);
-  const installRequested = useRef(false);
+  const installInProgress = useRef(false);
 
   const checkForUpdates = useCallback(async () => {
     const api = window.electronAPI;
@@ -49,6 +50,11 @@ export function UpdateNotifier() {
         setError(result.message);
         setErrorOperation('check');
         setStatus(result.state === 'unavailable' ? 'unavailable' : 'error');
+      } else if (result.state === 'no-update') {
+        setStatus('no-update');
+      } else if (result.state === 'available') {
+        setVersion(result.version || '');
+        setStatus('available');
       } else if (result.state === 'busy') {
         setStatus('idle');
       }
@@ -71,6 +77,7 @@ export function UpdateNotifier() {
       api.onUpdateChecking(() => setStatus('checking')),
       api.onUpdateAvailable((info) => {
         setVersion(info.version);
+        setReleaseNotes(info.releaseNotes || '');
         setProgress(null);
         setError('');
         setStatus('available');
@@ -78,22 +85,36 @@ export function UpdateNotifier() {
       }),
       api.onUpdateNotAvailable(() => {
         setError('');
+        setProgress(null);
         setStatus('no-update');
       }),
       api.onUpdateDownloadProgress((downloadProgress) => {
-        setProgress(downloadProgress.percent);
+        setProgress(Math.max(0, Math.min(100, Math.round(downloadProgress.percent))));
         setStatus('downloading');
+      }),
+      api.onUpdateVerifying((info) => {
+        setVersion(info.version);
+        setProgress(null);
+        setStatus('verifying');
       }),
       api.onUpdateDownloaded((info) => {
         setVersion(info.version);
+        setProgress(null);
         setError('');
         setStatus('downloaded');
         setDismissed(false);
       }),
+      api.onUpdateInstalling((info) => {
+        setVersion(info.version);
+        setStatus('installing');
+        setDismissed(false);
+      }),
       api.onUpdateError((updateError) => {
         setError(updateError.message);
-        setErrorOperation(updateError.operation ?? 'check');
+        setErrorOperation(updateError.operation || 'check');
+        setProgress(null);
         setStatus('error');
+        setDismissed(false);
       }),
     ];
 
@@ -110,9 +131,8 @@ export function UpdateNotifier() {
     if (!api || downloadInProgress.current) return;
 
     downloadInProgress.current = true;
-    setIsDownloading(true);
     setError('');
-    setProgress(null);
+    setProgress(0);
     setStatus('downloading');
     try {
       const result = await api.downloadUpdate();
@@ -121,6 +141,7 @@ export function UpdateNotifier() {
         setErrorOperation('download');
         setStatus(result.state === 'unavailable' ? 'unavailable' : 'error');
       } else if (result.state === 'downloaded') {
+        setVersion(result.version || version);
         setStatus('downloaded');
       } else if (result.state === 'busy') {
         setStatus('available');
@@ -131,22 +152,19 @@ export function UpdateNotifier() {
       setStatus('error');
     } finally {
       downloadInProgress.current = false;
-      setIsDownloading(false);
     }
   };
 
   const handleInstall = async () => {
     const api = window.electronAPI;
-    if (!api || installRequested.current) return;
+    if (!api || installInProgress.current) return;
 
-    installRequested.current = true;
-    setIsInstalling(true);
+    installInProgress.current = true;
     setError('');
     try {
       const result = await api.installUpdate();
       if (!result.ok) {
-        installRequested.current = false;
-        setIsInstalling(false);
+        installInProgress.current = false;
         setError(result.message);
         setErrorOperation('install');
         setStatus(result.state === 'unavailable' ? 'unavailable' : 'error');
@@ -154,8 +172,7 @@ export function UpdateNotifier() {
         setStatus('installation-pending');
       }
     } catch (requestError) {
-      installRequested.current = false;
-      setIsInstalling(false);
+      installInProgress.current = false;
       setError(getErrorMessage(requestError));
       setErrorOperation('install');
       setStatus('error');
@@ -164,8 +181,11 @@ export function UpdateNotifier() {
 
   if (dismissed) return null;
 
-  const displayedProgress =
-    progress === null ? null : Math.max(0, Math.min(100, Math.round(progress)));
+  const busy =
+    status === 'checking' ||
+    status === 'downloading' ||
+    status === 'verifying' ||
+    status === 'installing';
 
   return (
     <div
@@ -175,14 +195,15 @@ export function UpdateNotifier() {
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-start gap-2">
-          {status === 'checking' || status === 'downloading' ? (
+          {busy ? (
             <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-primary" />
           ) : status === 'downloaded' ? (
             <Check className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
           ) : status === 'error' || status === 'unavailable' ? (
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
           ) : null}
-          <div className="space-y-1">
+
+          <div className="min-w-0 space-y-1">
             {status === 'idle' && (
               <>
                 <p className="text-sm font-semibold">Classmate Companion</p>
@@ -192,63 +213,65 @@ export function UpdateNotifier() {
             {status === 'checking' && (
               <>
                 <p className="text-sm font-semibold">Checking for updates</p>
-                <p className="text-xs text-muted-foreground">This may take a moment.</p>
-              </>
-            )}
-            {status === 'available' && (
-              <>
-                <p className="text-sm font-semibold">Update available</p>
-                <p className="text-xs text-muted-foreground">
-                  Version {version} is ready to download.
-                </p>
+                <p className="text-xs text-muted-foreground">Looking for a newer application version.</p>
               </>
             )}
             {status === 'no-update' && (
               <>
-                <p className="text-sm font-semibold">You’re up to date</p>
-                <p className="text-xs text-muted-foreground">No new version is available.</p>
+                <p className="text-sm font-semibold">You are up to date</p>
+                <p className="text-xs text-muted-foreground">No newer application version is available.</p>
+              </>
+            )}
+            {status === 'available' && (
+              <>
+                <p className="text-sm font-semibold">Update available: version {version}</p>
+                {releaseNotes && (
+                  <p className="line-clamp-3 break-words text-xs text-muted-foreground">{releaseNotes}</p>
+                )}
               </>
             )}
             {status === 'downloading' && (
               <>
                 <p className="text-sm font-semibold">Downloading update</p>
                 <p className="text-xs text-muted-foreground">
-                  {displayedProgress === null
-                    ? 'Preparing download…'
-                    : `Downloading… ${displayedProgress}%`}
+                  Version {version} — {progress === null ? 'Preparing download' : `${progress}%`}
+                </p>
+              </>
+            )}
+            {status === 'verifying' && (
+              <>
+                <p className="text-sm font-semibold">Verifying update</p>
+                <p className="text-xs text-muted-foreground">
+                  Checking the integrity of version {version}.
                 </p>
               </>
             )}
             {status === 'downloaded' && (
               <>
-                <p className="text-sm font-semibold">Download completed</p>
+                <p className="text-sm font-semibold">Update ready: version {version}</p>
                 <p className="text-xs text-muted-foreground">
-                  Version {version} is ready. Restart when convenient to install it.
+                  Restart now to safely install the verified application update.
                 </p>
               </>
             )}
-            {status === 'installation-pending' && (
+            {(status === 'installing' || status === 'installation-pending') && (
               <>
-                <p className="text-sm font-semibold">Installation pending</p>
+                <p className="text-sm font-semibold">Restarting application</p>
                 <p className="text-xs text-muted-foreground">
-                  The application is restarting to install version {version}.
+                  Installing version {version}; the application will reopen automatically.
                 </p>
               </>
             )}
             {status === 'error' && (
               <>
-                <p className="text-sm font-semibold">
-                  {errorOperation === 'install'
-                    ? 'Update installation failed'
-                    : `Update ${errorOperation} failed`}
-                </p>
+                <p className="text-sm font-semibold">Update failed</p>
                 <p className="break-words text-xs text-muted-foreground">{error}</p>
               </>
             )}
             {status === 'unavailable' && (
               <>
                 <p className="text-sm font-semibold">Updater unavailable</p>
-                <p className="break-words text-xs text-muted-foreground">{error || developmentMessage}</p>
+                <p className="break-words text-xs text-muted-foreground">{error}</p>
               </>
             )}
           </div>
@@ -264,19 +287,16 @@ export function UpdateNotifier() {
         </Button>
       </div>
 
-      {status === 'downloading' && displayedProgress !== null && (
+      {status === 'downloading' && progress !== null && (
         <div
           className="mt-3 h-2 overflow-hidden rounded-full bg-muted"
           role="progressbar"
           aria-label="Update download progress"
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-valuenow={displayedProgress}
+          aria-valuenow={progress}
         >
-          <div
-            className="h-full rounded-full bg-primary transition-[width]"
-            style={{ width: `${displayedProgress}%` }}
-          />
+          <div className="h-full rounded-full bg-primary transition-[width]" style={{ width: `${progress}%` }} />
         </div>
       )}
 
@@ -288,15 +308,15 @@ export function UpdateNotifier() {
           </Button>
         )}
         {status === 'available' && (
-          <Button size="sm" onClick={handleDownload} disabled={isDownloading}>
+          <Button size="sm" onClick={handleDownload}>
             <Download className="mr-2 h-4 w-4" />
             Download update
           </Button>
         )}
         {status === 'downloaded' && (
-          <Button size="sm" onClick={handleInstall} disabled={isInstalling}>
+          <Button size="sm" onClick={handleInstall} disabled={installInProgress.current}>
             <RefreshCw className="mr-2 h-4 w-4" />
-            Restart &amp; Install
+            Restart and install
           </Button>
         )}
         {status === 'error' && (
@@ -310,20 +330,9 @@ export function UpdateNotifier() {
                   ? handleInstall
                   : checkForUpdates
             }
-            disabled={
-              errorOperation === 'download'
-                ? isDownloading
-                : errorOperation === 'install'
-                  ? isInstalling
-                  : false
-            }
           >
             <RotateCw className="mr-2 h-4 w-4" />
-            {errorOperation === 'download'
-              ? 'Retry download'
-              : errorOperation === 'install'
-                ? 'Retry installation'
-                : 'Try again'}
+            Retry
           </Button>
         )}
       </div>
