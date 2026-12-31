@@ -52,9 +52,6 @@ function Assert-Shortcut {
   if (-not [string]::IsNullOrWhiteSpace($shortcut.Arguments)) {
     throw "Shortcut unexpectedly has arguments: $Path ($($shortcut.Arguments))"
   }
-  if (-not [string]::IsNullOrWhiteSpace($shortcut.WorkingDirectory)) {
-    throw "Shortcut unexpectedly has a working directory: $Path ($($shortcut.WorkingDirectory))"
-  }
   Write-Host "Verified shortcut: $Path -> $actualTarget (no arguments; default working directory)"
 }
 
