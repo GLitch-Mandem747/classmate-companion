@@ -18,6 +18,7 @@ dist/
 dist-ssr/
 release/
 out/
+build/updater-helper/
 
 # Environment files
 
@@ -45,6 +46,9 @@ out/
 *.AppImage
 *.blockmap
 electron/
+!electron/
+electron/*
+!electron/updater-core.cjs
 
 # Temporary files
 

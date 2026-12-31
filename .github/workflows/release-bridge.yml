@@ -1,0 +1,56 @@
+# Run by hand once. Creates a DRAFT release; nothing reaches teachers until you publish it.
+name: Draft bridge release v1.0.3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bridge:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+      VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 1.27.5
+      - run: npm ci
+      - run: npm run build:bootstrap
+      - run: npm run stage:helper
+      - run: npm test
+      - run: npm run build
+      - name: Check version
+        run: node -e "if (require('./package.json').version !== '1.0.3') process.exit(1)"
+      - name: Build installer
+        run: npm exec -- electron-builder --win nsis --x64 --publish never
+      - name: Test installed launcher and shortcuts
+        shell: pwsh
+        run: |
+          ./scripts/test-installed-installer.ps1 `
+            -InstallerPath "release/Classmate-Companion-Setup-1.0.3.exe"
+      - name: Smoke test
+        run: node scripts/smoke-test-packaged.cjs "release\win-unpacked\resources\Classmate Companion Bootstrap.exe"
+      - name: Test packaged update and rollback
+        run: node scripts/test-update-packaged.cjs "release\win-unpacked" "Classmate Companion Runtime.exe"
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create v1.0.3 --draft --target "$GITHUB_SHA"
+          --title "Classmate Companion 1.0.3" --notes "Repairs automatic updates."
+          release/Classmate-Companion-Setup-1.0.3.exe
+          release/Classmate-Companion-Setup-1.0.3.exe.blockmap
+          release/latest.yml

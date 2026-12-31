@@ -14,6 +14,13 @@ import NotFound from "./pages/NotFound";
 
 import { AuthProvider } from "./hooks/useAuth";
 import { UpdateNotifier } from "./components/UpdateNotifier";
+import { useEffect } from "react";
+
+// Tells the desktop shell that the interface rendered (confirms an update worked).
+function ReportReady() {
+  useEffect(() => window.electronAPI?.reportReady(), []);
+  return null;
+}
 
 
 const queryClient = new QueryClient();
@@ -35,6 +42,8 @@ const App = () => (
           <Sonner />
 
           <UpdateNotifier />
+
+          <ReportReady />
 
           <Routes>
 

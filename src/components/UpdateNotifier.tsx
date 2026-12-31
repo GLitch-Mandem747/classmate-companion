@@ -250,7 +250,7 @@ export function UpdateNotifier() {
               <>
                 <p className="text-sm font-semibold">Update ready: version {version}</p>
                 <p className="text-xs text-muted-foreground">
-                  Restart now to safely install the verified application update.
+                  Export your marks first: unsaved marks are lost when the app restarts.
                 </p>
               </>
             )}

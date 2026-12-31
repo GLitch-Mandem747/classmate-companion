@@ -12,6 +12,9 @@ jobs:
   build-windows:
     runs-on: windows-2022
     timeout-minutes: 60
+    env:
+      VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+      VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
 
     steps:
       - name: Check out repository
@@ -25,8 +28,22 @@ jobs:
           node-version: 20
           cache: npm
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.27.5
+
       - name: Install locked dependencies
         run: npm ci
+
+      - name: Build recovery bootstrap
+        run: npm run build:bootstrap
+
+      - name: Stage updater helper with dependency closure
+        run: npm run stage:helper
+
+      - name: Run unit tests
+        run: npm test
 
       - name: Build production application
         run: npm run build
@@ -149,6 +166,17 @@ jobs:
             throw 'Installer verification failed.'
           }
 
+      - name: Install and validate launcher and shortcuts
+        shell: pwsh
+        env:
+          BUILD_OUTPUT: ${{ runner.temp }}\classmate-companion-windows-build
+        run: |
+          $installers = @(Get-ChildItem -LiteralPath $env:BUILD_OUTPUT -Filter 'Classmate-Companion-Setup-*.exe' -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly one installer for installed-launcher validation; found $($installers.Count)."
+          }
+          ./scripts/test-installed-installer.ps1 -InstallerPath $installers[0].FullName
+
       - name: Upload verified installer as a CI artifact (not a GitHub Release)
         uses: actions/upload-artifact@v4
         with:
@@ -171,54 +199,14 @@ jobs:
             throw 'ASAR application build failed.'
           }
 
-          @'
-          const crypto = require("node:crypto");
-          const fs = require("node:fs");
-          const path = require("node:path");
-          const asar = require("@electron/asar");
+          node scripts/smoke-test-packaged.cjs "$env:ASAR_BUILD_OUTPUT\win-unpacked\resources\Classmate Companion Bootstrap.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Smoke test failed.' }
 
-          const buildOutput = process.env.ASAR_BUILD_OUTPUT;
-          const artifactOutput = process.env.ASAR_ARTIFACT_OUTPUT;
-          const packageJson = require("./package.json");
-          const appAsar = path.join(buildOutput, "win-unpacked", "resources", "app.asar");
+          node scripts/test-update-packaged.cjs "$env:ASAR_BUILD_OUTPUT\win-unpacked" "Classmate Companion Runtime.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Update and rollback test failed.' }
 
-          if (!fs.existsSync(appAsar) || !fs.statSync(appAsar).isFile()) {
-            throw new Error(`Built app.asar is missing: ${appAsar}`);
-          }
-          const archive = fs.readFileSync(appAsar);
-          if (archive.length < 100) {
-            throw new Error("Built app.asar is unexpectedly small.");
-          }
-          if (fs.existsSync(path.join(buildOutput, "win-unpacked", "resources", "app.asar.unpacked"))) {
-            throw new Error("This ASAR-only update contains app.asar.unpacked resources and requires a full installer.");
-          }
-          const archiveFiles = asar.listPackage(appAsar).map((name) =>
-            name.replace(/\\\\/g, "/").replace(/^\\/+/, "")
-          );
-          if (archiveFiles.some((name) => name.startsWith("electron/updater-helper/"))) {
-            throw new Error("The independent updater helper must not be embedded in app.asar.");
-          }
-
-          fs.mkdirSync(artifactOutput);
-          fs.copyFileSync(appAsar, path.join(artifactOutput, "app.asar"));
-          const sha256 = crypto.createHash("sha256").update(archive).digest("hex");
-          const manifest = {
-            version: packageJson.version,
-            minimumSupportedVersion: packageJson.minimumSupportedVersion,
-            appAsarUrl: `https://github.com/GLitch-Mandem747/classmate-companion/releases/download/v${packageJson.version}/app.asar`,
-            sha256,
-            fileSize: archive.length,
-            releaseNotes: `Classmate Companion ${packageJson.version}`,
-            publishedAt: new Date().toISOString()
-          };
-          fs.writeFileSync(path.join(artifactOutput, "version.json"), JSON.stringify(manifest, null, 2));
-
-          console.log(`Verified app.asar (${archive.length} bytes, SHA-256 ${sha256}).`);
-          console.log(`Generated version.json for ${packageJson.version}.`);
-          '@ | node -
-          if ($LASTEXITCODE -ne 0) {
-            throw 'ASAR update artifact verification failed.'
-          }
+          node scripts/make-manifest.cjs "$env:ASAR_BUILD_OUTPUT\win-unpacked\resources\app.asar" $env:ASAR_ARTIFACT_OUTPUT
+          if ($LASTEXITCODE -ne 0) { throw 'Manifest generation failed.' }
 
       - name: Upload routine ASAR update artifacts (not a GitHub Release)
         uses: actions/upload-artifact@v4

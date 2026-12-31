@@ -31,6 +31,7 @@ interface UpdateError {
 }
 
 interface ElectronAPI {
+  reportReady: () => void;
   checkForUpdates: () => Promise<UpdateActionResult>;
   downloadUpdate: () => Promise<UpdateActionResult>;
   installUpdate: () => Promise<UpdateActionResult>;

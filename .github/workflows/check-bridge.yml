@@ -1,0 +1,21 @@
+# Old installations depend on v1.0.3 staying the latest release here.
+name: Check bridge release
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: vars.BRIDGE_LIVE == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          base=https://github.com/GLitch-Mandem747/classmate-companion/releases/latest/download
+          curl -fsSL "$base/latest.yml" -o latest.yml
+          grep -qx "version: 1.0.3" latest.yml
+          curl -fsSIL "$base/Classmate-Companion-Setup-1.0.3.exe" > /dev/null

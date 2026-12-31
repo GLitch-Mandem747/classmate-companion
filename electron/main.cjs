@@ -1,21 +1,21 @@
 const { app, BrowserWindow, ipcMain } = require("electron");
 const asar = require("@electron/asar");
 const crypto = require("crypto");
-const fs = require("fs");
-const fsp = fs.promises;
 const https = require("https");
+const net = require("net");
 const path = require("path");
 const { spawn } = require("child_process");
+const core = require("./updater-core.cjs");
 
+const fs = core.realFs();
+const fsp = fs.promises;
 const isDev = !app.isPackaged;
+const isSmokeTest = process.argv.includes("--smoke-test");
 const developmentMessage =
   "Automatic updates are available only in the packaged production application.";
-const manifestUrl =
-  "https://github.com/GLitch-Mandem747/classmate-companion/releases/latest/download/version.json";
-const officialOwner = "GLitch-Mandem747";
-const officialRepo = "classmate-companion";
+const officialOwner = core.REPO_OWNER;
+const officialRepo = core.UPDATES_REPO;
 const maximumManifestSize = 1024 * 1024;
-const maximumAsarSize = 250 * 1024 * 1024;
 const maxRedirects = 5;
 
 let mainWindow = null;
@@ -25,6 +25,86 @@ let installationStarted = false;
 let stagedArchivePath = null;
 let availableManifest = null;
 let activeOperation = null;
+let appReady = false;
+let mainInitializedAt = null;
+
+const targetArchive = () => path.join(process.resourcesPath, "app.asar");
+const resultFile = () => path.join(app.getPath("userData"), "last-update-result.json");
+const logFile = () => path.join(app.getPath("userData"), "updater.log");
+
+function log(message) {
+  console.log(message);
+  try {
+    fs.appendFileSync(logFile(), `${new Date().toISOString()} ${message}\n`);
+  } catch {}
+}
+
+function authenticateBootstrapLaunch() {
+  const pipePath = process.env.CLASSMATE_BOOTSTRAP_PIPE;
+  const bootstrapToken = process.env.CLASSMATE_BOOTSTRAP_PIPE_TOKEN;
+  if (
+    !pipePath ||
+    !/^[a-f0-9]{64}$/i.test(bootstrapToken || "") ||
+    process.env.CLASSMATE_BOOTSTRAP_LAUNCHED !== "1" ||
+    !/^[a-f0-9]{64}$/i.test(process.env.CLASSMATE_BOOTSTRAP_TOKEN || "")
+  ) {
+    return Promise.reject(new Error("The recovery bootstrap launch credentials are missing."));
+  }
+
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + 10000;
+    let socket = null;
+    let retryTimer = null;
+    let done = false;
+    const finish = (error) => {
+      if (done) return;
+      done = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (socket) socket.destroy();
+      if (error) reject(error);
+      else resolve();
+    };
+    const retry = () => {
+      if (done) return;
+      const previousSocket = socket;
+      socket = null;
+      if (previousSocket) {
+        previousSocket.removeAllListeners();
+        previousSocket.destroy();
+      }
+      retryTimer = setTimeout(attempt, 100);
+    };
+    const attempt = () => {
+      if (done) return;
+      if (Date.now() >= deadline) {
+        finish(new Error("The recovery bootstrap authentication timed out."));
+        return;
+      }
+      const currentSocket = net.createConnection(pipePath);
+      socket = currentSocket;
+      currentSocket.once("connect", () => {
+        currentSocket.write(`${JSON.stringify({ kind: "launch", bootstrapToken })}\n`);
+      });
+      currentSocket.once("data", (response) => {
+        if (response.toString().startsWith("accepted")) {
+          finish();
+          return;
+        }
+        retry();
+      });
+      currentSocket.once("error", retry);
+    };
+    attempt();
+  });
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
 
 function sendUpdateStatus(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -42,7 +122,7 @@ function getErrorMessage(error) {
 
 function reportUpdateError(error, operation = activeOperation || "check") {
   const message = getErrorMessage(error);
-  console.error("Update operation failed:", error);
+  log(`Update ${operation} failed: ${error?.stack || message}`);
   sendUpdateStatus("update-error", { message, operation });
   return { ok: false, state: "error", message, operation };
 }
@@ -53,49 +133,6 @@ function reportUnavailable() {
     state: "unavailable",
     message: developmentMessage,
   };
-}
-
-function parseSemanticVersion(value) {
-  if (typeof value !== "string") return null;
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(value.trim());
-  if (!match) return null;
-  return {
-    core: [Number(match[1]), Number(match[2]), Number(match[3])],
-    prerelease: match[4] ? match[4].split(".") : [],
-  };
-}
-
-function compareSemanticVersions(left, right) {
-  const leftVersion = parseSemanticVersion(left);
-  const rightVersion = parseSemanticVersion(right);
-  if (!leftVersion || !rightVersion) throw new Error("Invalid semantic version.");
-
-  for (let index = 0; index < 3; index += 1) {
-    if (leftVersion.core[index] !== rightVersion.core[index]) {
-      return leftVersion.core[index] > rightVersion.core[index] ? 1 : -1;
-    }
-  }
-
-  if (leftVersion.prerelease.length === 0 && rightVersion.prerelease.length === 0) return 0;
-  if (leftVersion.prerelease.length === 0) return 1;
-  if (rightVersion.prerelease.length === 0) return -1;
-
-  const length = Math.max(leftVersion.prerelease.length, rightVersion.prerelease.length);
-  for (let index = 0; index < length; index += 1) {
-    if (leftVersion.prerelease[index] === undefined) return -1;
-    if (rightVersion.prerelease[index] === undefined) return 1;
-    if (leftVersion.prerelease[index] === rightVersion.prerelease[index]) continue;
-
-    const leftNumeric = /^\d+$/.test(leftVersion.prerelease[index]);
-    const rightNumeric = /^\d+$/.test(rightVersion.prerelease[index]);
-    if (leftNumeric && rightNumeric) {
-      return Number(leftVersion.prerelease[index]) > Number(rightVersion.prerelease[index]) ? 1 : -1;
-    }
-    if (leftNumeric) return -1;
-    if (rightNumeric) return 1;
-    return leftVersion.prerelease[index] > rightVersion.prerelease[index] ? 1 : -1;
-  }
-  return 0;
 }
 
 function isTrustedRedirect(url) {
@@ -202,94 +239,16 @@ function downloadBuffer(url, maximumSize, onProgress) {
   });
 }
 
-function validateManifest(rawBuffer) {
-  let manifest;
-  try {
-    manifest = JSON.parse(rawBuffer.toString("utf8"));
-  } catch {
-    throw new Error("The update manifest is not valid JSON.");
-  }
-
-  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
-    throw new Error("The update manifest has an invalid format.");
-  }
-
-  const allowedKeys = new Set([
-    "version",
-    "minimumSupportedVersion",
-    "appAsarUrl",
-    "sha256",
-    "fileSize",
-    "releaseNotes",
-    "publishedAt",
-  ]);
-  if (Object.keys(manifest).some((key) => !allowedKeys.has(key))) {
-    throw new Error("The update manifest contains unsupported fields.");
-  }
-
-  if (!parseSemanticVersion(manifest.version)) throw new Error("The update manifest has an invalid version.");
-  if (!parseSemanticVersion(manifest.minimumSupportedVersion)) {
-    throw new Error("The update manifest has an invalid minimum supported version.");
-  }
-  if (compareSemanticVersions(manifest.minimumSupportedVersion, manifest.version) > 0) {
-    throw new Error("The update manifest minimum supported version exceeds the release version.");
-  }
-  if (typeof manifest.appAsarUrl !== "string") throw new Error("The update manifest has an invalid app archive URL.");
-  if (!/^[a-f0-9]{64}$/i.test(manifest.sha256 || "")) {
-    throw new Error("The update manifest has an invalid SHA-256 hash.");
-  }
-  if (!Number.isInteger(manifest.fileSize) || manifest.fileSize < 1 || manifest.fileSize > maximumAsarSize) {
-    throw new Error("The update manifest has an invalid archive size.");
-  }
-  if (typeof manifest.releaseNotes !== "string") throw new Error("The update manifest has invalid release notes.");
-  if (typeof manifest.publishedAt !== "string" || Number.isNaN(Date.parse(manifest.publishedAt))) {
-    throw new Error("The update manifest has an invalid published date.");
-  }
-
-  let appUrl;
-  try {
-    appUrl = new URL(manifest.appAsarUrl);
-  } catch {
-    throw new Error("The update manifest has an invalid app archive URL.");
-  }
-
-  const expectedUrl =
-    `https://github.com/${officialOwner}/${officialRepo}/releases/download/` +
-    `v${manifest.version}/app.asar`;
-  if (appUrl.protocol !== "https:" || appUrl.toString() !== expectedUrl) {
-    throw new Error("The update archive URL is not the official version-specific asset.");
-  }
-
-  if (compareSemanticVersions(app.getVersion(), manifest.minimumSupportedVersion) < 0) {
-    throw new Error("This installed version is too old to apply the published update.");
-  }
-  if (compareSemanticVersions(app.getVersion(), manifest.version) >= 0) {
-    return null;
-  }
-
-  return manifest;
-}
-
 async function sha256File(filePath) {
   const hash = crypto.createHash("sha256");
-  const stream = fs.createReadStream(filePath);
-  for await (const chunk of stream) hash.update(chunk);
+  for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
   return hash.digest("hex");
 }
 
-async function validateAsarArchive(filePath) {
-  const stat = await fsp.stat(filePath);
-  if (!stat.isFile() || stat.size < 100) throw new Error("The downloaded app archive is invalid.");
-
-  try {
-    const files = asar.listPackage(filePath).map((file) =>
-      file.replace(/\\/g, "/").replace(/^\/+/, "")
-    );
-    if (!files.includes("package.json")) {
-      throw new Error("The downloaded app archive does not contain package.json.");
-    }
-  } catch (error) {
-    throw new Error(`The downloaded app archive is corrupt: ${getErrorMessage(error)}`);
+function validateAsarArchive(filePath, version) {
+  const manifest = JSON.parse(asar.extractFile(filePath, "package.json").toString("utf8"));
+  if (manifest.version !== version) {
+    throw new Error("The downloaded application does not match the announced version.");
   }
 }
 
@@ -303,17 +262,27 @@ async function checkForUpdatesSafely() {
   activeOperation = "check";
   try {
     sendUpdateStatus("update-checking");
-    const rawManifest = await downloadBuffer(manifestUrl, maximumManifestSize);
-    const manifest = validateManifest(rawManifest);
-    if (!manifest) {
-      availableManifest = null;
-      stagedArchivePath = null;
+    availableManifest = null;
+    stagedArchivePath = null;
+    const raw = await downloadBuffer(core.MANIFEST_URL, maximumManifestSize);
+    const { state, manifest } = core.evaluateManifest(raw, app.getVersion());
+    if (state === "none") {
       sendUpdateStatus("update-not-available");
       return { ok: true, state: "no-update" };
     }
+    if (state === "needs-installer") {
+      throw new Error(
+        `Version ${manifest.version} needs the full installer. Download it from ${core.INSTALLER_PAGE}`
+      );
+    }
+    const last = readJson(resultFile());
+    if (last && !last.ok && last.version === manifest.version) {
+      throw new Error(
+        `Version ${manifest.version} could not be installed on this computer, so the previous version was kept.`
+      );
+    }
 
     availableManifest = manifest;
-    stagedArchivePath = null;
     sendUpdateStatus("update-available", {
       version: manifest.version,
       releaseNotes: manifest.releaseNotes,
@@ -341,64 +310,40 @@ async function downloadUpdateSafely() {
     };
   }
 
-  let temporaryPath = null;
-  let finalPath = null;
+  const { version } = availableManifest;
+  const stagingRoot = path.join(app.getPath("temp"), "Classmate-Companion-Updates");
+  const temporaryPath = path.join(stagingRoot, `app-${version}-${process.pid}.asar.part`);
+  const finalPath = path.join(stagingRoot, `app-${version}-${process.pid}.asar`);
   downloadInFlight = true;
   activeOperation = "download";
   try {
-    if (stagedArchivePath) {
-      await fsp.stat(stagedArchivePath);
-      sendUpdateStatus("update-downloaded", { version: availableManifest.version });
-      return { ok: true, state: "downloaded", version: availableManifest.version };
-    }
-
-    const stagingRoot = path.join(app.getPath("temp"), "Classmate-Companion-Updates");
     await fsp.mkdir(stagingRoot, { recursive: true });
-    temporaryPath = path.join(
-      stagingRoot,
-      `app-${availableManifest.version}-${process.pid}.asar.part`
-    );
-    finalPath = path.join(
-      stagingRoot,
-      `app-${availableManifest.version}-${process.pid}.asar`
-    );
-
     await fsp.rm(temporaryPath, { force: true });
     await fsp.rm(finalPath, { force: true });
 
     sendUpdateStatus("update-download-progress", { percent: 0 });
-    const archive = await downloadBuffer(
-      availableManifest.appAsarUrl,
-      maximumAsarSize,
-      (percent) => sendUpdateStatus("update-download-progress", { percent })
-    );
+    let shown = 0;
+    const archive = await downloadBuffer(availableManifest.appAsarUrl, core.MAX_ASAR_SIZE, (percent) => {
+      if (percent !== shown) sendUpdateStatus("update-download-progress", { percent: (shown = percent) });
+    });
     if (archive.length !== availableManifest.fileSize) {
-      throw new Error(
-        `The downloaded archive size is invalid (expected ${availableManifest.fileSize}, received ${archive.length}).`
-      );
+      throw new Error("The download was incomplete. Please try again.");
     }
     await fsp.writeFile(temporaryPath, archive, { flag: "wx" });
-    const temporaryHandle = await fsp.open(temporaryPath, "r");
-    await temporaryHandle.sync();
-    await temporaryHandle.close();
 
-    sendUpdateStatus("update-verifying", { version: availableManifest.version });
-    const actualHash = await sha256File(temporaryPath);
-    if (actualHash !== availableManifest.sha256.toLowerCase()) {
-      await fsp.rm(temporaryPath, { force: true });
-      throw new Error("The downloaded archive SHA-256 hash does not match the update manifest.");
+    sendUpdateStatus("update-verifying", { version });
+    if ((await sha256File(temporaryPath)) !== availableManifest.sha256.toLowerCase()) {
+      throw new Error("The downloaded file failed verification.");
     }
-
-    await validateAsarArchive(temporaryPath);
     await fsp.rename(temporaryPath, finalPath);
+    validateAsarArchive(finalPath, version);
     stagedArchivePath = finalPath;
 
-    sendUpdateStatus("update-downloaded", { version: availableManifest.version });
-    return { ok: true, state: "downloaded", version: availableManifest.version };
+    sendUpdateStatus("update-downloaded", { version });
+    return { ok: true, state: "downloaded", version };
   } catch (error) {
-    if (stagedArchivePath) await fsp.rm(stagedArchivePath, { force: true }).catch(() => {});
-    if (temporaryPath) await fsp.rm(temporaryPath, { force: true }).catch(() => {});
-    if (finalPath) await fsp.rm(finalPath, { force: true }).catch(() => {});
+    await fsp.rm(temporaryPath, { force: true }).catch(() => {});
+    await fsp.rm(finalPath, { force: true }).catch(() => {});
     stagedArchivePath = null;
     return reportUpdateError(error, "download");
   } finally {
@@ -407,15 +352,30 @@ async function downloadUpdateSafely() {
   }
 }
 
-async function confirmInstalledDirectoryWritable(directory, targetArchive) {
-  await fsp.access(directory, fs.constants.R_OK | fs.constants.W_OK);
-  await fsp.access(targetArchive, fs.constants.R_OK | fs.constants.W_OK);
-
-  const probe = path.join(directory, `.classmate-update-write-${process.pid}-${Date.now()}`);
-  const handle = await fsp.open(probe, "wx");
-  await handle.sync();
-  await handle.close();
-  await fsp.rm(probe, { force: true });
+function startHelper(extraArguments) {
+  const bootstrap = path.join(process.resourcesPath, "Classmate Companion Bootstrap.exe");
+  if (!fs.existsSync(bootstrap)) {
+    throw new Error("The recovery bootstrap is missing from this installation.");
+  }
+  const bootstrapArguments = [
+    "--mode=install",
+    `--pid=${process.pid}`,
+    `--previous-version=${app.getVersion()}`,
+    `--result=${resultFile()}`,
+    `--log=${logFile()}`,
+    ...extraArguments.map((value) => value.replace(/^--update-/, "--")),
+  ];
+  const helper = spawn(
+    bootstrap,
+    bootstrapArguments,
+    {
+      detached: true,
+      windowsHide: true,
+      stdio: "ignore",
+      env: process.env,
+    }
+  );
+  helper.unref();
 }
 
 async function installUpdateSafely() {
@@ -424,61 +384,41 @@ async function installUpdateSafely() {
     return {
       ok: false,
       state: "error",
-      message: "The verified update archive is not ready to install.",
+      message: "The verified update is not ready to install.",
       operation: "install",
     };
   }
-  if (installationStarted) {
-    return { ok: true, state: "installation-pending" };
-  }
-
+  if (installationStarted) return { ok: true, state: "installation-pending" };
   if (process.platform !== "win32") {
-    return {
-      ok: false,
-      state: "error",
-      message: "The separate ASAR update helper is currently available only on Windows.",
-      operation: "install",
-    };
+    return { ok: false, state: "error", message: "Updates are installed on Windows only.", operation: "install" };
   }
-
-  const targetArchive = path.join(process.resourcesPath, "app.asar");
-  const helperDirectory = path.join(process.resourcesPath, "updater-helper");
-  const helperEntry = path.join(helperDirectory, "package.json");
-  const helperLog = path.join(app.getPath("temp"), "Classmate-Companion-Updates", `helper-${process.pid}.log`);
 
   try {
-    if (!fs.existsSync(helperEntry)) {
-      throw new Error("The update helper is missing from the application installation.");
+    const files = core.transactionFiles(targetArchive());
+    try {
+      await core.readTransaction(files.transaction);
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        if (error.code === "ELEGACY_TRANSACTION") {
+          throw new Error("A legacy update transaction was preserved and needs manual recovery.");
+        }
+        throw error;
+      }
     }
-    await confirmInstalledDirectoryWritable(process.resourcesPath, targetArchive);
-
+    await core.assertArchiveWritable(targetArchive()).catch(() => {
+      throw new Error(
+        `Windows does not allow this account to update the app. Ask an administrator to run the full installer from ${core.INSTALLER_PAGE}`
+      );
+    });
     installationStarted = true;
     activeOperation = "install";
     sendUpdateStatus("update-installing", { version: availableManifest.version });
-
-    const helper = spawn(
-      process.execPath,
-      [
-        path.join(helperDirectory, "main.cjs"),
-        `--update-staged=${stagedArchivePath}`,
-        `--update-target=${targetArchive}`,
-        `--update-executable=${process.execPath}`,
-        `--update-pid=${process.pid}`,
-        `--update-sha256=${availableManifest.sha256.toLowerCase()}`,
-        `--update-log=${helperLog}`,
-      ],
-      {
-        detached: true,
-        windowsHide: true,
-        stdio: "ignore",
-        env: {
-          ...process.env,
-          ELECTRON_RUN_AS_NODE: "1",
-        },
-      }
-    );
-    helper.unref();
-
+    await fsp.rm(resultFile(), { force: true });
+    startHelper([
+      `--update-staged=${stagedArchivePath}`,
+      `--update-sha256=${availableManifest.sha256.toLowerCase()}`,
+      `--update-version=${availableManifest.version}`,
+    ]);
     setTimeout(() => app.quit(), 100);
     return { ok: true, state: "installation-pending" };
   } catch (error) {
@@ -488,10 +428,75 @@ async function installUpdateSafely() {
   }
 }
 
+// The interface calls this once it has rendered. Only then is a new version trusted.
+async function handleAppReady() {
+  if (appReady) return;
+  appReady = true;
+  if (isSmokeTest) return app.exit(0);
+  if (isDev) return;
+
+  const pipePath = process.env.CLASSMATE_UPDATE_PIPE;
+  if (pipePath) {
+    let socket;
+    try {
+      const files = core.transactionFiles(targetArchive());
+      const transaction = await core.readTransaction(files.transaction);
+      if (transaction.state === "health-pending") {
+        const now = new Date().toISOString();
+        const message = {
+          kind: "health",
+          transactionId: transaction.transactionId,
+          recoveryNonce: transaction.recoveryNonce,
+          ownerId: transaction.lockOwnership.ownerId,
+          signalToken: process.env.CLASSMATE_UPDATE_SIGNAL_TOKEN,
+          runningVersion: app.getVersion(),
+          stages: {
+            mainInitializedAt: mainInitializedAt || now,
+            rendererLoadedAt: now,
+            localReadyAt: now,
+            supabaseStatus: "pending",
+          },
+        };
+        socket = net.createConnection(pipePath);
+        await new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error("The updater readiness channel timed out.")), 5000);
+          socket.once("connect", () => socket.write(`${JSON.stringify(message)}\n`));
+          socket.once("data", (response) => {
+            clearTimeout(timeout);
+            if (response.toString().startsWith("accepted")) resolve();
+            else reject(new Error("The updater did not accept the readiness signal."));
+          });
+          socket.once("error", (error) => {
+            clearTimeout(timeout);
+            reject(error);
+          });
+        });
+      }
+    } catch (error) {
+      if (error.code === "ELEGACY_TRANSACTION") {
+        log("A legacy update transaction remains unresolved and was preserved.");
+      } else if (error.code !== "ENOENT") {
+        log(`Could not send update readiness to the helper: ${error.message}`);
+      }
+    } finally {
+      if (socket) socket.destroy();
+    }
+  }
+
+  const last = readJson(resultFile());
+  if (last && !last.ok) {
+    sendUpdateStatus("update-error", {
+      operation: "check",
+      message: `The update to version ${last.version} did not work, so your previous version was restored.`,
+    });
+  }
+}
+
 function setupUpdater() {
   ipcMain.handle("check-for-updates", checkForUpdatesSafely);
   ipcMain.handle("download-update", downloadUpdateSafely);
   ipcMain.handle("install-update", installUpdateSafely);
+  ipcMain.on("app-ready", () => { void handleAppReady(); });
 }
 
 function createWindow() {
@@ -523,21 +528,34 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
-  setupUpdater();
-  createWindow();
-
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+if (!isSmokeTest && !app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
   });
-});
 
-app.on("window-all-closed", () => {
-  if (!installationStarted && process.platform !== "darwin") {
-    app.quit();
-  } else if (installationStarted) {
-    app.quit();
-  }
-});
+  app.whenReady().then(async () => {
+    if (!isDev) {
+      try {
+        await authenticateBootstrapLaunch();
+      } catch (error) {
+        log(`Application launch rejected: ${error.message}`);
+        app.quit();
+        return;
+      }
+    }
+    mainInitializedAt = new Date().toISOString();
+    setupUpdater();
+    createWindow();
+    if (isSmokeTest) setTimeout(() => app.exit(1), 60000);
+
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+
+  app.on("window-all-closed", () => app.quit());
+}
